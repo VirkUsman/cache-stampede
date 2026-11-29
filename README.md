@@ -130,15 +130,81 @@ manual flush during a deploy.
 With no `REDIS_URL` it uses an in process store, which still shows the
 collapse because the collapse is in process anyway.
 
-## Tests
+## Setup, tests, benchmarks
 
-    go test ./...                   20 cases in process
-    REDIS_URL=... go test ./...     24, adding the Redis suite
+    go build ./...
+    go test -race ./...                        22 tests pass, 7 Redis tests skip
+    REDIS_URL=redis://localhost:6379/0 go test -race ./...    29 pass
+    go test -run xxx -bench . -benchmem ./internal/cachet
+    docker compose up --build                  the before and after table through Redis
 
 The interesting ones are the failure cases: two thousand callers producing
 one origin call, a stale value served while the origin is down, the error
 surfacing once the stale window has passed, and a thousand jittered TTLs
 landing on more than fifty distinct seconds rather than one.
+
+Against a real Redis (no mocks, `redis:7` in Docker on a random port):
+
+- 2,000 callers spread over 10 independent `Cache` instances sharing one
+  Redis: 10 origin calls, one per instance, which is the in process collapse
+  trade described above
+- 50 keys with 40 callers each: exactly 50 origin calls
+- a Redis that is not there at all: every call still returns the value
+- real clocks and real Redis expiry: stale value served after the logical TTL,
+  error surfaces after the physical one
+
+## Two bugs found while adding these
+
+**A panic in the shared function wedged the key.** `single.Group.Do` removed the
+key and released waiters after `fn` returned, so a panic skipped both. Every
+later caller for that key then waited on a call that would never finish, until
+its own context gave up. The cleanup is now deferred, waiters get `ErrPanic`,
+and the caller that ran the function sees its own panic. `TestAPanicDoesNotWedgeTheKey`
+covers it.
+
+**The default random source cost 6 KB per cache hit.** Each `Get` built a fresh
+seeded `rand.Rand` for the early refresh dice roll, which seeds a 607 word
+state. The default is now one mutex guarded source shared by cheap `Rand`
+wrappers. Hit cost on the in process store went from 14,742 ns and 6,196 B per
+op to 632 ns and 816 B (same machine, same benchmark, before and after).
+
+## Measured results
+
+`go test -run xxx -bench . -benchmem -count=3 ./internal/cachet`, Apple M1 Max
+(10 cores), Go 1.27, Redis 7 in a Docker container on Colima reached over
+loopback. Median of three. Hit benchmarks run with `RunParallel` on 10
+goroutines, so ns/op is wall time per operation across all of them.
+
+| Benchmark | ns/op | B/op | allocs/op |
+|---|---|---|---|
+| Hit, in process store (256 byte value) | 634 | 816 | 4 |
+| Hit, Redis | 52,400 | 1,021 | 10 |
+| Cold key, 1,000 callers, 5 ms origin | 6,376,951 | 209,062 | 3,105 |
+
+The cold key run reports **1.005 origin calls per iteration** (1.000 to 1.011
+across three runs): 1,000 goroutines, one origin call.
+
+`go run ./cmd/stampede` through Redis, 2,000 callers on one key, 50 ms origin:
+
+    run          origin calls  hits  collapsed  served stale  wall time
+    no defences  2000          0     0          0             111ms
+    collapsed    1             0     1999       0             56ms
+
+`go run ./cmd/stampede -callers 20000 -keys 50 -origin-ms 100`:
+
+    no defences  20000         0     0          0             500ms
+    collapsed    51            430   19519      0             519ms
+
+Fifty keys give 51 origin calls, not 50: one key was filled once, finished, and
+a late caller arrived after the in flight call had ended but before it was
+visible as a hit, so it started a second. That is the gap between collapsing
+and caching described above, not a bug. The wall time is the same as the
+undefended run because the load generator spends it on 20,000 goroutines
+rather than on the origin.
+
+A Redis hit is about 80 times a memory hit here. Most of that is the round trip
+through the container network, so a Redis on the same host would be nearer the
+floor, and a remote one further from it.
 
 ## Limits
 
