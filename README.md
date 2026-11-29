@@ -195,12 +195,12 @@ across three runs): 1,000 goroutines, one origin call.
     no defences  20000         0     0          0             500ms
     collapsed    51            430   19519      0             519ms
 
-Fifty keys give 51 origin calls, not 50: one key was filled once, finished, and
-a late caller arrived after the in flight call had ended but before it was
-visible as a hit, so it started a second. That is the gap between collapsing
-and caching described above, not a bug. The wall time is the same as the
-undefended run because the load generator spends it on 20,000 goroutines
-rather than on the origin.
+Fifty keys gave 51 origin calls, one more than keys. I did not isolate the
+cause. The likely reading is a caller that missed after an in flight call
+finished but before its value was readable in Redis, which is the gap between
+collapsing and caching described above; treat that as a hypothesis. The wall
+time matches the undefended run because the load generator spends it on 20,000
+goroutines rather than on the origin.
 
 A Redis hit is about 80 times a memory hit here. Most of that is the round trip
 through the container network, so a Redis on the same host would be nearer the
