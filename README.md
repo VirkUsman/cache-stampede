@@ -1,15 +1,13 @@
 # cache-stampede
 
-_Built with AI assistance._
-
 A read-through cache that does not take the database down when a popular
 key expires.
 
     2000 callers, 1 key, a 50ms origin, a 2s ttl, through redis
 
-    run          origin calls  hits  collapsed  served stale  wall time
-    no defences  2000          0     0          0             113ms
-    collapsed    1             0     1999       0             56ms
+    run          origin calls  hits  collapsed  rechecked  served stale  wall time
+    no defences  2000          0     0          0          0             110ms
+    collapsed    1             0     1999       0          0             94ms
 
 Go 1.23, Redis.
 
@@ -179,28 +177,67 @@ goroutines, so ns/op is wall time per operation across all of them.
 |---|---|---|---|
 | Hit, in process store (256 byte value) | 634 | 816 | 4 |
 | Hit, Redis | 52,400 | 1,021 | 10 |
-| Cold key, 1,000 callers, 5 ms origin | 6,376,951 | 209,062 | 3,105 |
+| Cold key, 1,000 callers, 5 ms origin | 7,054,383 | 202,625 | 3,097 |
 
-The cold key run reports **1.005 origin calls per iteration** (1.000 to 1.011
-across three runs): 1,000 goroutines, one origin call.
+These are after the fix described below, rerun on the same machine. The cold
+key run now reports **1.000 origin calls per iteration** in all three runs;
+before the fix it was 1.005 (1.000 to 1.011), at 6,376,951 ns/op. The extra
+0.7 ms per iteration is within what I see between runs of this benchmark and
+I have not separated it from noise.
 
 `go run ./cmd/stampede` through Redis, 2,000 callers on one key, 50 ms origin:
 
-    run          origin calls  hits  collapsed  served stale  wall time
-    no defences  2000          0     0          0             111ms
-    collapsed    1             0     1999       0             56ms
+    run          origin calls  hits  collapsed  rechecked  served stale  wall time
+    no defences  2000          0     0          0          0             110ms
+    collapsed    1             0     1999       0          0             94ms
 
 `go run ./cmd/stampede -callers 20000 -keys 50 -origin-ms 100`:
 
-    no defences  20000         0     0          0             500ms
-    collapsed    51            430   19519      0             519ms
+    no defences  20000         0     0          0          0             495ms
+    collapsed    50            0     19950      0          0             475ms
 
-Fifty keys gave 51 origin calls, one more than keys. I did not isolate the
-cause. The likely reading is a caller that missed after an in flight call
-finished but before its value was readable in Redis, which is the gap between
-collapsing and caching described above; treat that as a hypothesis. The wall
-time matches the undefended run because the load generator spends it on 20,000
-goroutines rather than on the origin.
+### Why fifty keys used to give 51 origin calls
+
+The first version of this README reported 51 origin calls for 50 keys and left
+the cause open. There were two causes, one in the load generator and one in the
+cache.
+
+**The load generator.** Each goroutine built its key with
+`time.Now().UnixNano()/1e9` in it. A round that crossed a second boundary sent
+the late goroutines to keys the cache had never seen, and each of those is an
+honest extra origin call. The run id is now taken once per round.
+
+**A real gap in the cache.** A caller reads Redis, misses, and only then joins
+the collapse group. If the leader's `Set` lands and the leader leaves the group
+in between, the caller finds nothing in flight, becomes a new leader and calls
+the origin for a value that is already cached. `TestMissDuringCompletionDoesNotCallTheOriginAgain`
+forces that interleaving with a store that holds one caller after its read; it
+failed with 2 origin calls before the fix. The fix: the leader reads the store
+once more before calling the origin and returns a fresh value if one was
+written after the entry the caller saw (for a plain miss, any fresh value). The
+cost is one extra store read per real miss, paid by the leader only. Waiters
+and hits are unchanged. Background refreshes pass the `WrittenAt` they saw, so
+a refresh that somebody else already did is not repeated. The `rechecked`
+column counts leaders that were saved this way.
+
+Measured with Redis 7 in Docker, 20,000 callers, 50 keys, ten runs each, origin
+calls for the collapsed round:
+
+| Build | 100 ms origin | 10 ms origin |
+|---|---|---|
+| before (`2dc5911`) | 50 to 66, 50 in 2 of 10 | not run |
+| generator fixed, cache not fixed | 51 to 66 over 30 runs, never 50 | 51 to 66, never 50 |
+| both fixed | 50 in 10 of 10 | 50 in 10 of 10, `rechecked` 7, 1 and 1 in three runs |
+
+So with the generator fixed, the cache gap alone still produced 1 to 16 extra
+calls in every run. With both fixed the count is exactly the key count. At a
+100 ms origin the recheck counter stayed at 0, which means the extra store read
+also shifted the timing so the gap was not hit; at 10 ms the counter shows the
+recheck catching callers that would otherwise have called the origin.
+
+The wall time of the collapsed 20,000 caller round matches the undefended one
+because the load generator spends it on 20,000 goroutines rather than on the
+origin.
 
 A Redis hit is about 80 times a memory hit here. Most of that is the round trip
 through the container network, so a Redis on the same host would be nearer the
