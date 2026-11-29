@@ -12,8 +12,14 @@ package single
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"sync"
 )
+
+// ErrPanic is what waiters receive when the call they were waiting for
+// panicked. The caller that ran it gets the panic itself.
+var ErrPanic = errors.New("single: the shared call panicked")
 
 // Result is one computed value, shared by everybody who waited for it.
 type Result[T any] struct {
@@ -88,12 +94,22 @@ func (g *Group[T]) Do(ctx context.Context, key string, fn func(context.Context) 
 	// The context here is the first caller's, which is a trap worth naming:
 	// if that caller goes away the work is cancelled for everybody waiting
 	// on it. Callers that care pass a context detached from the request.
+	//
+	// The cleanup is deferred. Without it a panic in fn left the key in the
+	// map and the WaitGroup open, so every later caller for that key waited
+	// on a call that would never finish.
+	panicked := true
+	defer func() {
+		if panicked {
+			c.err = fmt.Errorf("%w for key %q", ErrPanic, key)
+		}
+		g.mu.Lock()
+		delete(g.calls, key)
+		g.mu.Unlock()
+		c.wg.Done()
+	}()
 	c.value, c.err = fn(ctx)
-
-	g.mu.Lock()
-	delete(g.calls, key)
-	g.mu.Unlock()
-	c.wg.Done()
+	panicked = false
 
 	return Result[T]{Value: c.value, Err: c.err}
 }

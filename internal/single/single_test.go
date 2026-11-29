@@ -192,3 +192,56 @@ func TestStats(t *testing.T) {
 		t.Fatalf("%d keys still in flight after everybody finished", g.InFlight())
 	}
 }
+
+// A panic in the shared function used to leave the key in flight forever,
+// so every later caller for it blocked until its own context gave up.
+func TestAPanicDoesNotWedgeTheKey(t *testing.T) {
+	g := single.NewGroup[int]()
+
+	release := make(chan struct{})
+	waiter := make(chan single.Result[int], 1)
+	runnerDone := make(chan any, 1)
+
+	go func() {
+		defer func() { runnerDone <- recover() }()
+		g.Do(context.Background(), "k", func(context.Context) (int, error) {
+			<-release
+			panic("boom")
+		})
+	}()
+	for g.InFlight() == 0 {
+		time.Sleep(time.Millisecond)
+	}
+	go func() {
+		waiter <- g.Do(context.Background(), "k", func(context.Context) (int, error) { return 1, nil })
+	}()
+	for {
+		if _, c := g.Stats(); c == 1 {
+			break
+		}
+		time.Sleep(time.Millisecond)
+	}
+	close(release)
+
+	if r := <-runnerDone; r != "boom" {
+		t.Fatalf("the runner should see its own panic, got %v", r)
+	}
+	select {
+	case r := <-waiter:
+		if !errors.Is(r.Err, single.ErrPanic) {
+			t.Fatalf("waiter got %v, want ErrPanic", r.Err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("a waiter is still blocked after the call panicked")
+	}
+
+	if g.InFlight() != 0 {
+		t.Fatal("the key is still in flight")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	r := g.Do(ctx, "k", func(context.Context) (int, error) { return 7, nil })
+	if r.Err != nil || r.Value != 7 {
+		t.Fatalf("a later call on the same key got %v, %v", r.Value, r.Err)
+	}
+}
