@@ -75,15 +75,11 @@ func (c *Cache) init() {
 			c.Now = time.Now
 		}
 		if c.Rand == nil {
-			var mu sync.Mutex
-			r := rand.New(rand.NewSource(time.Now().UnixNano()))
-			c.Rand = func() *rand.Rand {
-				// math/rand's Rand is not safe for concurrent use, and the
-				// race detector says so under any real load.
-				mu.Lock()
-				defer mu.Unlock()
-				return rand.New(rand.NewSource(r.Int63()))
-			}
+			// One locked source shared by every caller. The Rand wrapping it
+			// is a few words, where building a seeded source per call
+			// allocated about 5 KB on every cache hit.
+			src := &lockedSource{src: rand.NewSource(time.Now().UnixNano()).(rand.Source64)}
+			c.Rand = func() *rand.Rand { return rand.New(src) }
 		}
 		if c.StaleFor == 0 {
 			c.StaleFor = DefaultStaleFor
@@ -92,6 +88,31 @@ func (c *Cache) init() {
 			c.Log = slog.New(slog.NewTextHandler(discard{}, nil))
 		}
 	})
+}
+
+// lockedSource makes a math/rand source safe for concurrent use, which the
+// race detector insists on under any real load.
+type lockedSource struct {
+	mu  sync.Mutex
+	src rand.Source64
+}
+
+func (l *lockedSource) Int63() int64 {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.src.Int63()
+}
+
+func (l *lockedSource) Uint64() uint64 {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.src.Uint64()
+}
+
+func (l *lockedSource) Seed(seed int64) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.src.Seed(seed)
 }
 
 type discard struct{}

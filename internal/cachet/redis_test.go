@@ -16,7 +16,9 @@ import (
 // survives the round trip through another process and that the physical
 // TTL behaves as the stale window needs it to, and a mock of Redis would
 // be a mock of exactly that.
-func redisStore(t *testing.T) *cachet.Redis {
+func redisStore(t *testing.T) *cachet.Redis { return redisStoreB(t) }
+
+func redisStoreB(t testing.TB) *cachet.Redis {
 	t.Helper()
 	addr := os.Getenv("REDIS_URL")
 	if addr == "" {
