@@ -44,6 +44,9 @@ type Stats struct {
 	OriginCalls  atomic.Int64
 	OriginErrors atomic.Int64
 	Collapsed    atomic.Int64
+	// Rechecked counts leaders that found a fresh value on their second
+	// read of the store and so did not call the origin.
+	Rechecked atomic.Int64
 }
 
 // Cache is a read-through cache with all three defences.
@@ -151,7 +154,7 @@ func (c *Cache) Get(ctx context.Context, key string) ([]byte, error) {
 			c.stats.Hits.Add(1)
 			if ShouldRecompute(entry, now, c.Rand()) {
 				c.stats.EarlyRefresh.Add(1)
-				c.refreshInBackground(key)
+				c.refreshInBackground(key, entry.WrittenAt)
 			}
 			return entry.Value, nil
 
@@ -160,18 +163,32 @@ func (c *Cache) Get(ctx context.Context, key string) ([]byte, error) {
 			// the old value meanwhile rather than making this caller wait.
 			c.stats.Misses.Add(1)
 			c.stats.ServedStale.Add(1)
-			c.refreshInBackground(key)
+			c.refreshInBackground(key, entry.WrittenAt)
 			return entry.Value, nil
 		}
 	}
 
 	c.stats.Misses.Add(1)
-	return c.fill(ctx, key)
+	return c.fill(ctx, key, time.Time{})
 }
 
 // fill computes the value, collapsing concurrent callers onto one call.
-func (c *Cache) fill(ctx context.Context, key string) ([]byte, error) {
+//
+// seen is the WrittenAt of the entry that sent the caller here, or zero for
+// a plain miss. The leader reads the store once more before calling the
+// origin. Without that, a caller whose read raced the previous leader's
+// write (read before the Set, reached the group after the in-flight entry
+// was removed) became a new leader and called the origin for a value that
+// was already cached. A newer, fresh entry than the one the caller saw means
+// somebody else already did this work.
+func (c *Cache) fill(ctx context.Context, key string, seen time.Time) ([]byte, error) {
 	res := c.group.Do(ctx, key, func(ctx context.Context) ([]byte, error) {
+		if raw, found, err := c.Store.Get(ctx, key); err == nil && found {
+			if e, derr := Decode(raw); derr == nil && e.WrittenAt.After(seen) && !e.Stale(c.Now()) {
+				c.stats.Rechecked.Add(1)
+				return e.Value, nil
+			}
+		}
 		start := c.Now()
 		c.stats.OriginCalls.Add(1)
 
@@ -212,13 +229,13 @@ func (c *Cache) fill(ctx context.Context, key string) ([]byte, error) {
 // the refresh is about to be served from the old value and will go away,
 // and cancelling the refresh with it would mean the key is never refreshed
 // by anybody.
-func (c *Cache) refreshInBackground(key string) {
+func (c *Cache) refreshInBackground(key string, seen time.Time) {
 	c.refresh.Add(1)
 	go func() {
 		defer c.refresh.Done()
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cancel()
-		if _, err := c.fill(ctx, key); err != nil && !errors.Is(err, context.Canceled) {
+		if _, err := c.fill(ctx, key, seen); err != nil && !errors.Is(err, context.Canceled) {
 			// Not fatal: the stale value is still being served, which is
 			// the point of keeping it.
 			c.Log.Warn("background refresh failed, still serving stale", "key", key, "err", err)

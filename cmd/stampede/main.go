@@ -32,7 +32,7 @@ func main() {
 		*callers, *keys, *originMS, *ttl, name)
 
 	w := tabwriter.NewWriter(os.Stdout, 0, 0, 2, ' ', 0)
-	fmt.Fprintln(w, "run\torigin calls\thits\tcollapsed\tserved stale\twall time")
+	fmt.Fprintln(w, "run\torigin calls\thits\tcollapsed\trechecked\tserved stale\twall time")
 
 	naive := runRound(store, "naive", *callers, *keys, *originMS, *ttl, false)
 	row(w, "no defences", naive)
@@ -50,13 +50,14 @@ type result struct {
 	calls       int64
 	hits        int64
 	collapsed   int64
+	rechecked   int64
 	servedStale int64
 	wall        time.Duration
 }
 
 func row(w *tabwriter.Writer, label string, r result) {
-	fmt.Fprintf(w, "%s\t%d\t%d\t%d\t%d\t%s\n",
-		label, r.calls, r.hits, r.collapsed, r.servedStale, r.wall.Round(time.Millisecond))
+	fmt.Fprintf(w, "%s\t%d\t%d\t%d\t%d\t%d\t%s\n",
+		label, r.calls, r.hits, r.collapsed, r.rechecked, r.servedStale, r.wall.Round(time.Millisecond))
 }
 
 // runRound drives the load. With collapse off, every miss calls the origin
@@ -71,13 +72,17 @@ func runRound(store cachet.Store, prefix string, callers, keys, originMS int, tt
 
 	c := &cachet.Cache{Store: store, Origin: origin, TTL: ttl}
 
+	// One run id per round, taken once. Taking the clock inside each
+	// goroutine let a round that crossed a second boundary read keys that
+	// were new to the cache, which shows up as extra origin calls.
+	run := time.Now().UnixNano()
 	start := time.Now()
 	var wg sync.WaitGroup
 	for i := 0; i < callers; i++ {
 		wg.Add(1)
 		go func(i int) {
 			defer wg.Done()
-			key := fmt.Sprintf("%s:%d:%d", prefix, time.Now().UnixNano()/1e9, i%keys)
+			key := fmt.Sprintf("%s:%d:%d", prefix, run, i%keys)
 			if collapse {
 				_, _ = c.Get(context.Background(), key)
 				return
@@ -97,6 +102,7 @@ func runRound(store cachet.Store, prefix string, callers, keys, originMS int, tt
 		calls:       calls.Load(),
 		hits:        c.Stats().Hits.Load(),
 		collapsed:   c.Stats().Collapsed.Load(),
+		rechecked:   c.Stats().Rechecked.Load(),
 		servedStale: c.Stats().ServedStale.Load(),
 		wall:        time.Since(start),
 	}
